@@ -1,17 +1,11 @@
-// Nonogram solver entry for make.fun bounty "Build the best nonogram solver, 2 December 2026"
-// (make.fun/bounty/nonogram-solver-01-run-20261202).
+// Nonogram solver entry v2 (experimental) for make.fun bounty
+// "Build the best nonogram solver, 2 December 2026".
 //
-// Strategy: exact line solving by DP over block placements, propagated to a fixed
-// point; full probing at the root; depth-first search with propagation at every
-// node. Budgets are counted in line solves (work units), never wall time, so two
-// runs write identical bytes. A global work budget keeps the whole 10-puzzle set
-// inside the 60-second run limit; the per-puzzle share is proportional to area.
-//
-// Usage (local, practice set):
-//   MAKEFUN_INPUT_DIR=practice/input MAKEFUN_OUTPUT_DIR=out node main.ts
-// Scoring:
-//   MAKEFUN_OUTPUT_DIR=out MAKEFUN_REFERENCE_DIR=practice/reference \
-//   MAKEFUN_SCORES_DIR=scores node <kit>/program/scorer/score.ts
+// Strategy: exact line solving by DP over block placements, propagated to a
+// fixed point via a work queue; depth-first search with placement-count
+// branching and randomized restarts.
+// Budgets are counted in line solves (work units), never wall time, so two
+// runs write identical bytes.
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -25,6 +19,10 @@ interface Puzzle {
   height: number;
   rows: number[][];
   cols: number[][];
+  rowSum: number[]; // sum of clue blocks per row
+  colSum: number[];
+  rowMax: number[]; // largest block per row (0 if none)
+  colMax: number[];
 }
 
 // ---------------------------------------------------------------- parsing
@@ -32,25 +30,47 @@ function readPuzzle(text: string): Puzzle {
   const lines = text.trim().split('\n');
   const [width, height] = lines[0]!.split(' ').map(Number);
   const clue = (l: string): number[] => (l.trim() === '0' ? [] : l.trim().split(/\s+/).map(Number));
+  const rows = lines.slice(1, 1 + height!).map(clue);
+  const cols = lines.slice(1 + height!, 1 + height! + width!).map(clue);
+  const sum = (c: number[]): number => c.reduce((a, b) => a + b, 0);
+  const max = (c: number[]): number => (c.length ? Math.max(...c) : 0);
   return {
     width: width!,
     height: height!,
-    rows: lines.slice(1, 1 + height!).map(clue),
-    cols: lines.slice(1 + height!, 1 + height! + width!).map(clue),
+    rows,
+    cols,
+    rowSum: rows.map(sum),
+    colSum: cols.map(sum),
+    rowMax: rows.map(max),
+    colMax: cols.map(max),
   };
 }
 
 // ------------------------------------------------------- one line, exactly
+// Scratch buffers reused across all solveLine calls (single-threaded).
+const MAXL = 256;
+const scrEmpty = new Int32Array(MAXL + 1);
+const scrFilled = new Int32Array(MAXL + 1);
+const scrFwd = new Uint8Array((MAXL + 1) * (MAXL + 1));
+const scrBwd = new Uint8Array((MAXL + 1) * (MAXL + 2));
+const scrCanEmpty = new Uint8Array(MAXL);
+const scrFillMark = new Int32Array(MAXL + 1);
+
 // Solve one line against its clue: every placement of the blocks consistent
 // with the known cells is considered; cells that agree in all placements are
 // settled. Returns false on contradiction.
 function solveLine(line: Int8Array, clue: number[], out: Int8Array): boolean {
   const L = line.length;
   const k = clue.length;
-
-  // Prefix counts of known EMPTY / FILLED, for O(1) range checks.
-  const emptyBefore = new Int32Array(L + 1);
-  const filledBefore = new Int32Array(L + 1);
+  if (k === 0) {
+    for (let i = 0; i < L; i++) {
+      if (line[i] === FILLED) return false;
+      out[i] = EMPTY;
+    }
+    return true;
+  }
+  const emptyBefore = scrEmpty;
+  const filledBefore = scrFilled;
   for (let i = 0; i < L; i++) {
     emptyBefore[i + 1] = emptyBefore[i] + (line[i] === EMPTY ? 1 : 0);
     filledBefore[i + 1] = filledBefore[i] + (line[i] === FILLED ? 1 : 0);
@@ -58,12 +78,16 @@ function solveLine(line: Int8Array, clue: number[], out: Int8Array): boolean {
   const noEmpty = (a: number, b: number): boolean => emptyBefore[b]! - emptyBefore[a]! === 0;
   const noFilled = (a: number, b: number): boolean => filledBefore[b]! - filledBefore[a]! === 0;
 
-  // fwd[j][i]: blocks 0..j-1 fit inside [0, i). bwd[j][i]: blocks j..k-1 fit inside [i, L).
+  // NOTE: the fwd/bwd recurrences below are the original solver's, verbatim:
+  // each row sweep reads values computed earlier in the SAME row sweep.
+  // The scratch buffers are reused, so boundary cells the original got for
+  // free from fresh zeroed arrays are zeroed explicitly.
   const W = L + 1;
-  const fwd = new Uint8Array((k + 1) * W);
+  const fwd = scrFwd;
   for (let i = 0; i <= L; i++) fwd[i] = noFilled(0, i) ? 1 : 0;
   for (let j = 1; j <= k; j++) {
     const len = clue[j - 1]!;
+    fwd[j * W] = 0;
     for (let i = 1; i <= L; i++) {
       let ok = fwd[j * W + i - 1] === 1 && line[i - 1] !== FILLED;
       const s = i - len;
@@ -77,7 +101,11 @@ function solveLine(line: Int8Array, clue: number[], out: Int8Array): boolean {
   if (fwd[k * W + L] !== 1) return false;
 
   const W2 = L + 2;
-  const bwd = new Uint8Array((k + 1) * W2);
+  const bwd = scrBwd;
+  for (let j = 0; j <= k; j++) {
+    bwd[j * W2 + L] = 0;
+    bwd[j * W2 + L + 1] = 0;
+  }
   for (let i = 0; i <= L; i++) bwd[k * W2 + i] = noFilled(i, L) ? 1 : 0;
   for (let j = k - 1; j >= 0; j--) {
     const len = clue[j]!;
@@ -92,19 +120,23 @@ function solveLine(line: Int8Array, clue: number[], out: Int8Array): boolean {
     }
   }
 
-  // A cell may be empty iff some split of the blocks leaves it outside all blocks.
-  const canEmpty = new Uint8Array(L);
+  const canEmpty = scrCanEmpty;
   for (let c = 0; c < L; c++) {
-    if (line[c] === FILLED) continue;
+    if (line[c] === FILLED) {
+      canEmpty[c] = 0;
+      continue;
+    }
+    let v = 0;
     for (let j = 0; j <= k; j++) {
       if (fwd[j * W + c] === 1 && bwd[j * W2 + c + 1] === 1) {
-        canEmpty[c] = 1;
+        v = 1;
         break;
       }
     }
+    canEmpty[c] = v;
   }
-  // A cell is filled in some placement iff some block covers it in a feasible split.
-  const fillMark = new Int32Array(L + 1);
+  const fillMark = scrFillMark;
+  for (let i = 0; i <= L; i++) fillMark[i] = 0;
   for (let j = 0; j < k; j++) {
     const len = clue[j]!;
     for (let s = 0; s + len <= L; s++) {
@@ -131,8 +163,9 @@ function solveLine(line: Int8Array, clue: number[], out: Int8Array): boolean {
 }
 
 // ------------------------------------------------------------ propagation
-// Line-solve every dirty line to a fixed point. Returns 'solved' | 'stuck' |
-// 'contradiction'. `work` counts line solves; stops at `budget` with 'stuck'.
+// Queue-based line solving to a fixed point. A line with no known cells
+// whose largest block fits inside the slack can settle nothing and is
+// skipped for free. `work` counts actual solveLine calls.
 function lineSolve(
   p: Puzzle,
   grid: Int8Array,
@@ -142,50 +175,81 @@ function lineSolve(
 ): { status: 'solved' | 'stuck' | 'contradiction'; work: number } {
   const W = p.width;
   const H = p.height;
-  const rowDirty = dirtyRows ?? new Uint8Array(H).fill(1);
-  const colDirty = dirtyCols ?? new Uint8Array(W).fill(1);
   const rowBuf = new Int8Array(W);
   const rowOut = new Int8Array(W);
   const colBuf = new Int8Array(H);
   const colOut = new Int8Array(H);
+  const inQ = new Uint8Array(H + W);
+  const queue = new Int32Array(H + W);
+  const qcap = H + W;
+  let qh = 0;
+  let qt = 0;
+  let qn = 0;
+  const push = (code: number): void => {
+    if (!inQ[code]) {
+      inQ[code] = 1;
+      queue[qt] = code;
+      qt = (qt + 1) % qcap;
+      qn++;
+    }
+  };
+  if (dirtyRows || dirtyCols) {
+    if (dirtyRows) for (let y = 0; y < H; y++) if (dirtyRows[y]) push(y);
+    if (dirtyCols) for (let x = 0; x < W; x++) if (dirtyCols[x]) push(H + x);
+  } else {
+    for (let y = 0; y < H; y++) push(y);
+    for (let x = 0; x < W; x++) push(H + x);
+  }
   let work = 0;
-  for (let more = true; more; ) {
-    more = false;
-    for (let y = 0; y < H; y++) {
-      if (!rowDirty[y]) continue;
-      rowDirty[y] = 0;
+  while (qn > 0) {
+    const code = queue[qh]!;
+    qh = (qh + 1) % qcap;
+    qn--;
+    inQ[code] = 0;
+    if (code < H) {
+      const y = code;
       let unknown = 0;
+      let known = 0;
       for (let x = 0; x < W; x++) {
-        rowBuf[x] = grid[y * W + x]!;
-        if (rowBuf[x] === UNKNOWN) unknown++;
+        const v = grid[y * W + x]!;
+        rowBuf[x] = v;
+        if (v === UNKNOWN) unknown++;
+        else known++;
       }
       if (unknown === 0) continue;
+      if (known === 0) {
+        const slack = W - (p.rowSum[y]! + p.rows[y]!.length - 1);
+        if (p.rowMax[y]! <= slack) continue;
+      }
       if (++work > budget) return { status: 'stuck', work };
       if (!solveLine(rowBuf, p.rows[y]!, rowOut)) return { status: 'contradiction', work };
       for (let x = 0; x < W; x++) {
         if (rowOut[x] !== rowBuf[x]) {
           grid[y * W + x] = rowOut[x]!;
-          colDirty[x] = 1;
-          more = true;
+          push(H + x);
         }
       }
-    }
-    for (let x = 0; x < W; x++) {
-      if (!colDirty[x]) continue;
-      colDirty[x] = 0;
+    } else {
+      const x = code - H;
       let unknown = 0;
+      let known = 0;
       for (let y = 0; y < H; y++) {
-        colBuf[y] = grid[y * W + x]!;
-        if (colBuf[y] === UNKNOWN) unknown++;
+        const v = grid[y * W + x]!;
+        colBuf[y] = v;
+        if (v === UNKNOWN) unknown++;
+        else known++;
       }
       if (unknown === 0) continue;
+      if (known === 0) {
+        const slack = H - (p.colSum[x]! + p.cols[x]!.length - 1);
+        if (p.colMax[x]! <= slack) continue;
+      }
       if (++work > budget) return { status: 'stuck', work };
       if (!solveLine(colBuf, p.cols[x]!, colOut)) return { status: 'contradiction', work };
       for (let y = 0; y < H; y++) {
         if (colOut[y] !== colBuf[y]) {
           grid[y * W + x] = colOut[y]!;
-          rowDirty[y] = 1;
-          more = true;
+          push(y);
         }
       }
     }
@@ -502,7 +566,7 @@ const OUTPUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 // puzzle: each puzzle's share is its fraction of the area still unsolved, so
 // work the small puzzles do not need flows to the big ones. Tuned so the
 // practice set finishes far inside 60 s (measured: see README in this folder).
-const TOTAL_WORK_BUDGET = 750_000;
+const TOTAL_WORK_BUDGET = 1_100_000;
 
 const ids = readdirSync(INPUT).sort();
 const puzzles = ids.map((id) => ({ id, p: readPuzzle(readFileSync(join(INPUT, id, 'puzzle.txt'), 'utf8')) }));
